@@ -26,6 +26,11 @@ button { cursor: pointer; }
 body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; }
 .app-shell { min-height: 100vh; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); overflow: hidden; }
 .light-mode { --bg: #f8f9fa; --surface: #fff; --surface-2: #f4f5f7; --surface-3: #eef0f3; --line: #d8dbe1; --text: #25272b; --muted: #656970; }
+.light-mode .help-list strong, .light-mode .parameter-count strong { color: #4338ca; }
+.light-mode .model-item.active { color: #312e81; }
+.light-mode .set-item.active { color: #1e3a8a; }
+.light-mode .set-meta em, .light-mode .prototype-label { color: #4c1d95; background: #ede9fe; }
+.light-mode .generation-warning, .light-mode .locked-banner, .light-mode .user-badge.guest { color: #704b00; }
 .topbar { height: 48px; flex: 0 0 48px; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 0 16px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .brand-area, .top-actions, .brand, .context-label, .button-group, .user-badge, .divider, .model-item > span, .section-heading, .panel-heading, .matrix-title, .matrix-title > span, .export-actions, .parameter-name, .parameter-meta, .value-tag, .add-value, .modal-actions, .dialog h2, .set-title, .set-meta { display: flex; align-items: center; }
 .brand-area, .top-actions { gap: 12px; min-width: 0; }
@@ -195,3 +200,11 @@ tr:hover td { background: rgba(99,102,241,.08); }
 .error-toast svg { color: #ff8581; }
 button:disabled { cursor: not-allowed; opacity: .5; }
 @media (max-width: 760px) { .api-link { display: none; } .user-badge { padding: 5px; } }
+.workspace-toolbar { flex-wrap: wrap; }
+.model-title { flex: 1 1 300px; }
+.file-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
+.file-button { position: relative; overflow: hidden; cursor: pointer; }
+.file-button input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.file-button:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.file-button:focus-within { outline: 2px solid var(--blue-bright); outline-offset: 2px; }
+@media (max-width: 760px) { .topbar { flex-wrap: wrap; } .sidebar-footer { display: flex; } .workspace { min-height: 0; } }
