@@ -2,25 +2,28 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiPost, readUsernameCookie, type ApiModel, type ApiSavedSet } from '@/lib/api'
-import { RspPairwiseView, type Model, type Parameter } from './rsp-pairwise-view'
-type IpogWorkerMessage =
-  | { type: 'progress'; parameterIndex: number; parameterCount: number }
-  | { type: 'complete'; tests: string[][] }
-  | { type: 'error'; message: string }
+import { parseModel, parseScenarios, downloadModel, downloadScenarios } from '@/lib/pairwise-files'
+import { RspPairwiseView, type Model, type Parameter, type TestSet } from './rsp-pairwise-view'
 
-const emptyModel = (name = ''): Model => ({ id: name, name, parameters: [], sets: [] })
-
-function isUnavailable(error: unknown) {
-  return error instanceof ApiError && (error.status === 0 || error.status >= 500)
+type WorkerMessage = { type: 'progress'; parameterIndex: number; parameterCount: number } | { type: 'complete'; tests: string[][] } | { type: 'error'; message: string }
+const emptyModel = (): Model => ({ id: '', name: '', parameters: [], sets: [] })
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'Požadavek se nepodařilo dokončit.'
+const uniqueName = (name: string, existing: string[], limit = 256) => {
+  const value = name.trim()
+  if (!value || value.length > limit) throw new Error(`Název musí obsahovat 1 až ${limit} znaků.`)
+  if (existing.includes(value)) throw new Error(`Položka „${value}“ již existuje.`)
+  return value
 }
 
 export function RspPairwiseApi() {
-  const [models, setModels] = useState<Model[]>([])
-  const [selectedName, setSelectedName] = useState('')
+  const [guestModels, setGuestModels] = useState<Model[]>([])
+  const [accountModels, setAccountModels] = useState<Model[]>([])
+  const [guestSelected, setGuestSelected] = useState('')
+  const [accountSelected, setAccountSelected] = useState('')
   const [activeSetName, setActiveSetName] = useState('')
   const [user, setUser] = useState<string | null>(null)
   const [apiUnavailable, setApiUnavailable] = useState(false)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
   const [modal, setModal] = useState(false)
   const [registering, setRegistering] = useState(false)
@@ -35,310 +38,274 @@ export function RspPairwiseApi() {
   const [workerActive, setWorkerActive] = useState(false)
   const [generationProgress, setGenerationProgress] = useState('')
   const [generationNotice, setGenerationNotice] = useState('')
-  const workerRef = useRef<Worker | null>(null)
-  const generationTimerRef = useRef<number | null>(null)
+  const [fileBusy, setFileBusy] = useState(false)
+  const epochRef = useRef(0)
   const cancelGenerationRef = useRef<(() => void) | null>(null)
-
+  const userRef = useRef<string | null>(null)
+  const models = user ? accountModels : guestModels
+  const selectedName = user ? accountSelected : guestSelected
+  const setSelectedName = user ? setAccountSelected : setGuestSelected
+  const setModels = user ? setAccountModels : setGuestModels
   const model = useMemo(() => models.find((item) => item.name === selectedName) ?? emptyModel(), [models, selectedName])
   const activeSet = model.sets.find((item) => item.name === activeSetName) ?? null
 
-  const showError = useCallback((error: unknown) => {
-    if (isUnavailable(error)) setApiUnavailable(true)
-    setMessage(error instanceof Error ? error.message : 'Požadavek se nepodařilo dokončit.')
+  const switchUser = useCallback((next: string | null) => {
+    epochRef.current++
+    cancelGenerationRef.current?.()
+    userRef.current = next
+    if (next) { setAccountModels([]); setAccountSelected('') }
+    setUser(next)
+    setActiveSetName('')
+    setGenerationNotice('')
   }, [])
-
-  const loadModels = useCallback(async (signedInUser = readUsernameCookie()) => {
+  const showError = useCallback((error: unknown) => {
+    if (error instanceof ApiError && (error.status === 0 || error.status >= 500 || error.status === 404)) setApiUnavailable(true)
+    setMessage(errorText(error))
+  }, [])
+  const loadModels = useCallback(async (signedInUser: string, epoch = epochRef.current) => {
     setLoading(true)
     try {
       const result = await apiPost<{ models: string[] }>('models/get')
-      const loaded = await Promise.all(result.models.map(async (name) => {
+      const loaded: Model[] = await Promise.all((result.models ?? []).map(async (name) => {
         const details = await apiPost<ApiModel>('model/get', { m_name: name })
-        return {
-          id: name,
-          name,
-          parameters: details.parameters.map((parameter) => ({ id: `${name}/${parameter.p_name}`, name: parameter.p_name, values: parameter.values })),
-          sets: details.sets.map((saved) => ({ id: `${name}/${saved.name}`, name: saved.name, strength: saved.n_way, tests: [] })),
-        }
+        return { id: name, name, parameters: (details.parameters ?? []).map((p) => ({ id: `${name}/${p.p_name}`, name: p.p_name, values: p.values ?? [] })), sets: (details.sets ?? []).map((s) => ({ id: `${name}/${s.name}`, name: s.name, strength: s.n_way, parameters: [], tests: [], loaded: false })) }
       }))
-      setModels(loaded)
-      setSelectedName((current) => loaded.some((item) => item.name === current) ? current : loaded[0]?.name ?? '')
-      setActiveSetName('')
-      setUser(signedInUser)
+      if (epoch !== epochRef.current) return
+      setAccountModels((current) => loaded.map((model) => ({ ...model, sets: model.sets.map((set) => current.find((item) => item.name === model.name)?.sets.find((old) => old.name === set.name && old.loaded) ?? set) })))
+      setAccountSelected((current) => loaded.some((item) => item.name === current) ? current : loaded[0]?.name ?? '')
       setApiUnavailable(false)
-      setMessage('')
     } catch (error) {
+      if (epoch !== epochRef.current) return
       if (error instanceof ApiError && error.status === 401) {
-        setModels([])
-        setSelectedName('')
-        setUser(null)
-        setApiUnavailable(false)
-        setMessage('')
-      } else {
-        if (error instanceof ApiError && error.status === 404) setApiUnavailable(true)
-        showError(error)
-      }
+        switchUser(null)
+        setMessage('Relace vypršela. Hostovská data zůstala zachována.')
+      } else showError(error)
     } finally {
-      setLoading(false)
+      if (epoch === epochRef.current || !userRef.current) setLoading(false)
     }
-  }, [showError])
+  }, [showError, switchUser])
 
   useEffect(() => {
-    void loadModels()
-  }, [loadModels])
+    const knownUser = readUsernameCookie()
+    if (knownUser) { switchUser(knownUser); void loadModels(knownUser, epochRef.current) }
+    return () => { epochRef.current++; cancelGenerationRef.current?.() }
+  }, [loadModels, switchUser])
 
-  useEffect(() => () => {
-    cancelGenerationRef.current?.()
-  }, [])
-
-  async function perform<T>(operation: () => Promise<T>, success?: string) {
+  async function perform<T>(operation: () => Promise<T>, success?: string): Promise<T | null> {
+    const epoch = epochRef.current
     try {
       const result = await operation()
+      if (epoch !== epochRef.current) return null
       setMessage(success ?? '')
-      if (success) window.setTimeout(() => setMessage(''), 3000)
       setApiUnavailable(false)
       return result
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
-        setUser(null)
-        setModels([])
-        setSelectedName('')
-      }
-      showError(error)
+      if (epoch !== epochRef.current) return null
+      if (error instanceof ApiError && error.status === 401 && userRef.current) {
+        switchUser(null)
+        setMessage('Relace vypršela. Hostovská data zůstala zachována.')
+      } else showError(error)
       return null
     }
   }
+  function updateModel(fn: (item: Model) => Model) { setModels((current) => current.map((item) => item.name === model.name ? fn(item) : item)) }
+  function guard(fn: () => void) { try { fn() } catch (error) { showError(error) } }
 
   async function submitAuth(event: React.FormEvent) {
     event.preventDefault()
-    const body = registering ? { username, email, passwd: password } : { email, passwd: password }
-    const result = await perform(() => apiPost<Record<string, never>>(registering ? 'register' : 'login', body))
+    const result = await perform(() => apiPost<Record<string, never>>(registering ? 'register' : 'login', registering ? { username, email, passwd: password } : { email, passwd: password }))
     if (result !== null) {
       const signedInUser = readUsernameCookie() ?? (registering ? username.trim() : email.trim().toLowerCase())
-      setUser(signedInUser)
-      setModal(false)
-      setPassword('')
-      await loadModels(signedInUser)
+      switchUser(signedInUser); setModal(false); setPassword(''); await loadModels(signedInUser, epochRef.current)
     }
   }
-
   async function logout() {
-    const result = await perform(() => apiPost<Record<string, never>>('logout'))
-    if (result !== null) {
-      setUser(null)
-      setModels([])
-      setSelectedName('')
-      setMessage('Odhlášení proběhlo.')
-    }
+    if (await perform(() => apiPost('logout')) !== null) { switchUser(null); setMessage('Odhlášení proběhlo. Hostovská data zůstala zachována.') }
   }
-
   async function createModel(event: React.FormEvent) {
     event.preventDefault()
-    const name = newModelName.trim()
-    if (!name) return
-    const result = await perform(() => apiPost('model/create', { m_name: name }), 'Model byl vytvořen.')
-    if (result !== null) {
+    try {
+      const name = uniqueName(newModelName, models.map((m) => m.name))
+      if (!user) { setGuestModels((current) => [...current, { id: name, name, parameters: [], sets: [] }]); setGuestSelected(name); setActiveSetName('') }
+      else { const epoch = epochRef.current; if (await perform(() => apiPost('model/create', { m_name: name })) !== null) { await loadModels(user, epoch); if (epoch === epochRef.current) setAccountSelected(name) } else return }
       setNewModelName('')
-      await loadModels(user)
-      setSelectedName(name)
-    }
+    } catch (error) { showError(error) }
   }
-
-  async function renameModel(name: string) {
-    const nextName = name.trim()
-    if (!nextName || nextName === model.name) return
-    const result = await perform(() => apiPost('model/rename', { m_name: model.name, m_new_name: nextName }), 'Název modelu byl uložen.')
-    if (result !== null) {
-      setSelectedName(nextName)
-      await loadModels(user)
-      setSelectedName(nextName)
-    }
+  async function renameModel(raw: string) {
+    if (raw.trim() === model.name) return
+    try {
+      const name = uniqueName(raw, models.map((m) => m.name))
+      if (!user) { updateModel((m) => ({ ...m, id: name, name })); setGuestSelected(name) }
+      else { const epoch = epochRef.current; if (await perform(() => apiPost('model/rename', { m_name: model.name, m_new_name: name })) !== null) { await loadModels(user, epoch); if (epoch === epochRef.current) setAccountSelected(name) } }
+    } catch (error) { showError(error) }
   }
-
   async function deleteModel() {
     if (!model.name || !window.confirm(`Opravdu smazat model „${model.name}“?`)) return
-    const result = await perform(() => apiPost('model/destroy', { m_name: model.name }), 'Model byl smazán.')
-    if (result !== null) await loadModels(user)
+    if (!user) { const remaining = models.filter((m) => m.name !== model.name); setGuestModels(remaining); setGuestSelected(remaining[0]?.name ?? ''); setActiveSetName('') }
+    else if (await perform(() => apiPost('model/destroy', { m_name: model.name })) !== null) { setActiveSetName(''); await loadModels(user) }
   }
-
   async function createParameter(event: React.FormEvent) {
     event.preventDefault()
-    const name = newParameterName.trim()
-    if (!name || !model.name) return
-    const result = await perform(() => apiPost('model/param/create', { m_name: model.name, p_name: name }), 'Parametr byl přidán.')
-    if (result !== null) {
-      setNewParameterName('')
-      await loadModels(user)
-    }
-  }
-
-  async function renameParameter(oldName: string, nextName: string) {
-    const next = nextName.trim()
-    if (!next || next === oldName) return
-    const result = await perform(() => apiPost('model/param/rename', { m_name: model.name, p_name: oldName, p_new_name: next }), 'Název parametru byl uložen.')
-    if (result !== null) await loadModels(user)
-  }
-
-  async function deleteParameter(parameterName: string) {
-    if (!window.confirm(`Opravdu smazat parametr „${parameterName}“?`)) return
-    const result = await perform(() => apiPost('model/param/destroy', { m_name: model.name, p_name: parameterName }), 'Parametr byl smazán.')
-    if (result !== null) await loadModels(user)
-  }
-
-  async function addValue(parameterName: string, value: string) {
     if (!model.name) return
-    const result = await perform(() => apiPost('model/param/value/add', { m_name: model.name, p_name: parameterName, value }), 'Hodnota byla přidána.')
-    if (result !== null) await loadModels(user)
+    try {
+      if (model.parameters.length >= 100) throw new Error('Model může mít nejvýše 100 parametrů.')
+      const name = uniqueName(newParameterName, model.parameters.map((p) => p.name))
+      if (!user) updateModel((m) => ({ ...m, parameters: [...m.parameters, { id: `${m.name}/${name}`, name, values: [] }] }))
+      else if (await perform(() => apiPost('model/param/create', { m_name: model.name, p_name: name })) !== null) await loadModels(user)
+      else return
+      setNewParameterName('')
+    } catch (error) { showError(error) }
   }
-
+  async function renameParameter(oldName: string, raw: string) {
+    if (raw.trim() === oldName) return
+    try {
+      const name = uniqueName(raw, model.parameters.map((p) => p.name))
+      if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === oldName ? { ...p, name } : p) }))
+      else if (await perform(() => apiPost('model/param/rename', { m_name: model.name, p_name: oldName, p_new_name: name })) !== null) await loadModels(user)
+    } catch (error) { showError(error) }
+  }
+  async function deleteParameter(name: string) {
+    if (!window.confirm(`Opravdu smazat parametr „${name}“?`)) return
+    if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.filter((p) => p.name !== name) }))
+    else if (await perform(() => apiPost('model/param/destroy', { m_name: model.name, p_name: name })) !== null) await loadModels(user)
+  }
+  async function addValue(parameterName: string, raw: string) {
+    try {
+      const parameter = model.parameters.find((p) => p.name === parameterName)
+      if (!parameter) return
+      if (parameter.values.length >= 100) throw new Error('Parametr může mít nejvýše 100 hodnot.')
+      const value = uniqueName(raw, parameter.values, 512)
+      if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === parameterName ? { ...p, values: [...p.values, value] } : p) }))
+      else if (await perform(() => apiPost('model/param/value/add', { m_name: model.name, p_name: parameterName, value })) !== null) await loadModels(user)
+    } catch (error) { showError(error) }
+  }
   async function removeValue(parameterName: string, value: string) {
-    const result = await perform(() => apiPost('model/param/value/remove', { m_name: model.name, p_name: parameterName, value }), 'Hodnota byla odebrána.')
-    if (result !== null) await loadModels(user)
+    if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === parameterName ? { ...p, values: p.values.filter((v) => v !== value) } : p) }))
+    else if (await perform(() => apiPost('model/param/value/remove', { m_name: model.name, p_name: parameterName, value })) !== null) await loadModels(user)
   }
-
-  function runIpogWorker(parameters: Parameter[], coverage: number) {
+  function runWorker(parameters: Parameter[], coverage: number) {
     return new Promise<string[][]>((resolve, reject) => {
       const worker = new Worker('/ipog.worker.mjs', { type: 'module' })
-      workerRef.current = worker
       setWorkerActive(true)
-
-      const cleanup = () => {
-        if (generationTimerRef.current !== null) window.clearTimeout(generationTimerRef.current)
-        generationTimerRef.current = null
-        worker.terminate()
-        if (workerRef.current === worker) workerRef.current = null
-        cancelGenerationRef.current = null
-        setWorkerActive(false)
-      }
-
-      const fail = (error: Error) => {
-        cleanup()
-        reject(error)
-      }
-
+      const cleanup = () => { window.clearTimeout(timer); worker.terminate(); cancelGenerationRef.current = null; setWorkerActive(false) }
+      const fail = (error: Error) => { cleanup(); reject(error) }
+      const timer = window.setTimeout(() => fail(new Error('Výpočet překročil limit 60 sekund. Zkuste nižší sílu pokrytí.')), 60_000)
       cancelGenerationRef.current = () => fail(new DOMException('Výpočet byl zrušen.', 'AbortError'))
-      generationTimerRef.current = window.setTimeout(() => {
-        fail(new Error('Výpočet překročil limit 60 sekund. Worker byl ukončen; zkuste nižší sílu pokrytí.'))
-      }, 60_000)
-
-      worker.onmessage = (event: MessageEvent<IpogWorkerMessage>) => {
+      worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
         const response = event.data
-        if (response.type === 'progress') {
-          setGenerationProgress(`IPOG: parametr ${response.parameterIndex} z ${response.parameterCount}`)
-        } else if (response.type === 'complete') {
-          cleanup()
-          resolve(response.tests)
-        } else {
-          fail(new Error(response.message))
-        }
+        if (response.type === 'progress') setGenerationProgress(`IPOG: parametr ${response.parameterIndex} z ${response.parameterCount}`)
+        else if (response.type === 'complete') { cleanup(); resolve(response.tests) }
+        else fail(new Error(response.message))
       }
-
-      worker.onerror = (event) => {
-        event.preventDefault()
-        fail(new Error(event.message || 'IPOG worker se nepodařilo spustit.'))
-      }
-
-      try {
-        worker.postMessage({
-          parameters: parameters.map(({ values }) => ({ values })),
-          strength: coverage,
-        })
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error('IPOG worker se nepodařilo spustit.'))
-      }
+      worker.onerror = (event) => { event.preventDefault(); fail(new Error(event.message || 'IPOG worker se nepodařilo spustit.')) }
+      worker.postMessage({ parameters: parameters.map(({ values }) => ({ values })), strength: coverage })
     })
   }
-
-  function cancelGeneration() {
-    cancelGenerationRef.current?.()
-    setGenerationProgress('')
-    setMessage('Výpočet byl zrušen.')
+  async function saveSet(set: TestSet) {
+    if (!user) { updateModel((m) => ({ ...m, sets: [...m.sets, set] })); setActiveSetName(set.name); return true }
+    const epoch = epochRef.current
+    if (await perform(() => apiPost('model/set/save', { m_name: model.name, name: set.name, n_way: set.strength, data_json: { parameters: set.parameters, tests: set.tests } })) === null) return false
+    await loadModels(user, epoch)
+    if (epoch !== epochRef.current) return false
+    setAccountModels((current) => current.map((m) => m.name === model.name ? { ...m, sets: m.sets.map((s) => s.name === set.name ? set : s) } : m))
+    setActiveSetName(set.name)
+    return true
   }
-
   async function generateSet() {
-    if (!model.name || !model.parameters.length || isGenerating) return
-    const effectiveStrength = Math.min(strength, model.parameters.length)
-    const setName = newSetName.trim() || `Sada ${effectiveStrength}-way`
-    const parameters = model.parameters.map((item) => item.name)
-    setIsGenerating(true)
-    setGenerationNotice(effectiveStrength < strength
-      ? `Síla pokrytí byla automaticky upravena z ${strength}-way na ${effectiveStrength}-way, protože model má jen ${parameters.length} parametrů.`
-      : '')
-    setGenerationProgress('Připravuji IPOG…')
-
+    if (!model.name || !model.parameters.length || isGenerating || model.parameters.some((p) => !p.values.length)) return
+    const epoch = epochRef.current
     try {
-      const tests = await runIpogWorker(model.parameters, effectiveStrength)
-      setGenerationProgress('Ukládám vygenerovanou sadu…')
-      const result = await perform(() => apiPost('model/set/save', {
-        m_name: model.name,
-        name: setName,
-        n_way: effectiveStrength,
-        data_json: { parameters, tests },
-      }), 'Vygenerovaná sada byla uložena.')
-      if (result !== null) {
-        setNewSetName('')
-        await loadModels(user)
-        setActiveSetName(setName)
-        await loadSet(setName)
-      }
-    } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) showError(error)
-    } finally {
-      setIsGenerating(false)
-      setWorkerActive(false)
-      setGenerationProgress('')
-    }
+      const coverage = Math.min(strength, model.parameters.length)
+      const name = uniqueName(newSetName.trim() || `Sada ${coverage}-way`, model.sets.map((s) => s.name))
+      const parameters = model.parameters.map((p) => p.name)
+      setIsGenerating(true)
+      setGenerationNotice(coverage < strength ? `Síla pokrytí byla upravena z ${strength}-way na ${coverage}-way podle počtu parametrů.` : '')
+      setGenerationProgress('Připravuji IPOG…')
+      const tests = await runWorker(model.parameters, coverage)
+      if (epoch !== epochRef.current) return
+      setGenerationProgress('Ukládám sadu…')
+      if (await saveSet({ id: `${model.name}/${name}`, name, strength: coverage, parameters, tests, loaded: true })) { setNewSetName(''); setMessage('Sada byla uložena.') }
+    } catch (error) { if (!(error instanceof DOMException && error.name === 'AbortError')) showError(error) }
+    finally { setIsGenerating(false); setWorkerActive(false); setGenerationProgress('') }
   }
-
-  async function loadSet(name: string) {
-    setActiveSetName(name)
+  async function fetchSet(name: string): Promise<TestSet | null> {
+    const existing = model.sets.find((s) => s.name === name)
+    if (!existing) return null
+    if (!user) return existing
     const saved = await perform(() => apiPost<ApiSavedSet>('model/set/get', { m_name: model.name, name }))
-    if (saved) {
-      const tests = saved.data_json?.tests ?? []
-      setModels((current) => current.map((item) => item.name === model.name ? {
-        ...item,
-        sets: item.sets.map((entry) => entry.name === name ? { ...entry, tests, strength: saved.n_way } : entry),
-      } : item))
-    }
+    if (!saved) return null
+    const set = { ...existing, parameters: saved.data_json?.parameters ?? [], tests: saved.data_json?.tests ?? [], strength: saved.n_way, loaded: true }
+    updateModel((m) => ({ ...m, sets: m.sets.map((s) => s.name === name ? set : s) }))
+    return set
   }
-
+  async function loadSet(name: string) { setActiveSetName(name); await fetchSet(name) }
   async function deleteSet(name: string) {
     if (!window.confirm(`Opravdu smazat sadu „${name}“?`)) return
-    const result = await perform(() => apiPost('model/set/erase', { m_name: model.name, name }), 'Sada byla smazána.')
-    if (result !== null) {
-      if (activeSetName === name) setActiveSetName('')
-      await loadModels(user)
-    }
+    if (!user) updateModel((m) => ({ ...m, sets: m.sets.filter((s) => s.name !== name) }))
+    else if (await perform(() => apiPost('model/set/erase', { m_name: model.name, name })) !== null) await loadModels(user)
+    else return
+    if (activeSetName === name) setActiveSetName('')
   }
-
-  return <RspPairwiseView
-    state={{ models, selectedName, activeSetName, user, apiUnavailable, loading, message, modal, registering, username, email, password, newModelName, newParameterName, newSetName, strength, isGenerating, workerActive, generationProgress, generationNotice, model, activeSet }}
-    actions={{
-      retryApi: () => { void loadModels(user) },
-      logout: () => { void logout() },
-      openAuth: () => setModal(true),
-      closeAuth: () => setModal(false),
-      createModel: (event) => { void createModel(event) },
-      selectModel: (name) => { setSelectedName(name); setActiveSetName('') },
-      loadSet: (name) => { void loadSet(name) },
-      deleteSet: (name) => { void deleteSet(name) },
-      deleteModel: () => { void deleteModel() },
-      renameModel: (name) => { void renameModel(name) },
-      changeStrength: (value) => { setStrength(value); setGenerationNotice('') },
-      changeNewSetName: setNewSetName,
-      generateSet: () => { void generateSet() },
-      cancelGeneration,
-      createParameter: (event) => { void createParameter(event) },
-      renameParameter: (oldName, newName) => { void renameParameter(oldName, newName) },
-      deleteParameter: (name) => { void deleteParameter(name) },
-      addValue: (parameterName, value) => { void addValue(parameterName, value) },
-      removeValue: (parameterName, value) => { void removeValue(parameterName, value) },
-      submitAuth: (event) => { void submitAuth(event) },
-      toggleRegistration: () => setRegistering((value) => !value),
-      changeUsername: setUsername,
-      changeEmail: setEmail,
-      changePassword: setPassword,
-      changeNewModelName: setNewModelName,
-      changeNewParameterName: setNewParameterName,
-    }}
-  />
+  async function importFile(mode: 'model' | 'scenarios', file: File) {
+    const epoch = epochRef.current
+    setFileBusy(true)
+    try {
+      const content = await file.text()
+      if (epoch !== epochRef.current) return
+      if (mode === 'model') {
+        const imported = parseModel(file.name, content)
+        uniqueName(imported.name, models.map((m) => m.name))
+        if (!user) { setGuestModels((current) => [...current, imported]); setGuestSelected(imported.name); setActiveSetName('') }
+        else {
+          let created = false
+          try {
+            const current = await apiPost<{ models: string[] }>('models/get')
+            uniqueName(imported.name, current.models)
+            await apiPost('model/create', { m_name: imported.name }); created = true
+            for (const parameter of imported.parameters) {
+              if (epoch !== epochRef.current) return
+              await apiPost('model/param/create', { m_name: imported.name, p_name: parameter.name })
+              for (const value of parameter.values) {
+                if (epoch !== epochRef.current) return
+                await apiPost('model/param/value/add', { m_name: imported.name, p_name: parameter.name, value })
+                await new Promise((resolve) => window.setTimeout(resolve, 120))
+              }
+            }
+            if (epoch !== epochRef.current) return
+            await loadModels(user, epoch); setAccountSelected(imported.name)
+          } catch (error) {
+            if (epoch !== epochRef.current) return
+            if (error instanceof ApiError && error.status === 401) {
+              switchUser(null)
+              setMessage(`Relace vypršela. ${created ? `Model „${imported.name}“ mohl být importován jen částečně; po přihlášení jej zkontrolujte.` : 'Import nebyl proveden.'}`)
+              return
+            }
+            await loadModels(user, epoch)
+            throw new Error(created ? `Import se zastavil po částečném zápisu: ${errorText(error)}. Zkontrolujte model „${imported.name}“ na serveru a případně jej ručně opravte nebo smažte.` : errorText(error))
+          }
+        }
+        setMessage('Model byl importován.')
+      } else {
+        if (!model.name) throw new Error('Nejdříve vyberte model.')
+        const set = parseScenarios(file.name, content, model)
+        uniqueName(set.name, model.sets.map((s) => s.name))
+        if (await saveSet(set)) setMessage(set.parameters.join('\u0000') === model.parameters.map((p) => p.name).join('\u0000') ? 'Sada byla importována.' : 'Sada byla importována. Její hlavičky se liší od aktuálního modelu.')
+      }
+    } catch (error) {
+      if (epoch === epochRef.current) {
+        if (error instanceof ApiError && error.status === 401 && userRef.current) { switchUser(null); setMessage('Relace vypršela. Zkontrolujte případný částečně importovaný model po opětovném přihlášení.') }
+        else showError(error)
+      }
+    } finally { setFileBusy(false) }
+  }
+  async function exportSet(format: 'csv' | 'json' | 'xml') {
+    if (!activeSetName) return
+    const set = await fetchSet(activeSetName)
+    if (set) guard(() => downloadScenarios(model.name, set, format))
+  }
+  return <RspPairwiseView state={{ models, selectedName, activeSetName, user, apiUnavailable, loading, message, modal, registering, username, email, password, newModelName, newParameterName, newSetName, strength, isGenerating, workerActive, generationProgress, generationNotice, model, activeSet, fileBusy }} actions={{
+    retryApi: () => { if (user) void loadModels(user) }, useGuest: () => { if (!fileBusy) { switchUser(null); setMessage('Přepnuto do hostovského režimu. Serverová relace může být stále aktivní.') } }, logout: () => { if (!fileBusy) void logout() }, openAuth: () => { if (!fileBusy) setModal(true) }, closeAuth: () => setModal(false),
+    createModel: (event) => { void createModel(event) }, selectModel: (name) => { if (fileBusy) return; epochRef.current++; cancelGenerationRef.current?.(); setLoading(false); setSelectedName(name); setActiveSetName('') }, loadSet: (name) => { void loadSet(name) }, deleteSet: (name) => { void deleteSet(name) }, deleteModel: () => { void deleteModel() }, renameModel: (name) => { void renameModel(name) }, changeStrength: (value) => { setStrength(value); setGenerationNotice('') }, changeNewSetName: setNewSetName, generateSet: () => { void generateSet() }, cancelGeneration: () => { cancelGenerationRef.current?.(); setMessage('Výpočet byl zrušen.') }, createParameter: (event) => { void createParameter(event) }, renameParameter: (oldName, newName) => { void renameParameter(oldName, newName) }, deleteParameter: (name) => { void deleteParameter(name) }, addValue: (name, value) => { void addValue(name, value) }, removeValue: (name, value) => { void removeValue(name, value) }, submitAuth: (event) => { void submitAuth(event) }, toggleRegistration: () => setRegistering((value) => !value), changeUsername: setUsername, changeEmail: setEmail, changePassword: setPassword, changeNewModelName: setNewModelName, changeNewParameterName: setNewParameterName,
+    importFile: (mode, file) => { void importFile(mode, file) }, exportModel: (format) => guard(() => downloadModel(model, format)), exportSet: (format) => { void exportSet(format) },
+  }} />
 }
