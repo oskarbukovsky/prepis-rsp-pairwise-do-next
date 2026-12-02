@@ -3,7 +3,7 @@ import './globals.css'
 
 export const metadata: Metadata = {
   title: 'RSP Pairwise',
-  description: 'Tvorba a správa pairwise testovacích scénářů v hostovském režimu nebo s účtem.',
+  description: 'Statický klient pro tvorbu pairwise testovacích scénářů s připojením k externímu API.',
 }
 
 
