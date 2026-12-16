@@ -14,6 +14,19 @@ const uniqueName = (name: string, existing: string[], limit = 256) => {
   if (existing.includes(value)) throw new Error(`Položka „${value}“ již existuje.`)
   return value
 }
+const mutationIntervalMs = 200
+
+async function mapWithConcurrency<T, R>(items: T[], concurrency: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++
+      results[index] = await mapper(items[index] as T)
+    }
+  }))
+  return results
+}
 
 export function RspPairwiseApi() {
   const [guestModels, setGuestModels] = useState<Model[]>([])
@@ -41,6 +54,8 @@ export function RspPairwiseApi() {
   const [fileBusy, setFileBusy] = useState(false)
   const epochRef = useRef(0)
   const cancelGenerationRef = useRef<(() => void) | null>(null)
+  const mutationQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const lastMutationAtRef = useRef(0)
   const userRef = useRef<string | null>(null)
   const models = user ? accountModels : guestModels
   const selectedName = user ? accountSelected : guestSelected
@@ -60,16 +75,22 @@ export function RspPairwiseApi() {
   }, [])
   const showError = useCallback((error: unknown) => {
     if (error instanceof ApiError && (error.status === 0 || error.status >= 500 || error.status === 404)) setApiUnavailable(true)
+    if (error instanceof ApiError && error.status === 429) {
+      const waitSeconds = error.retryAfterMs === undefined ? null : Math.max(1, Math.ceil(error.retryAfterMs / 1000))
+      const retryMessage = waitSeconds ? ` Počkejte ${waitSeconds} s a zkuste to znovu.` : ' Počkejte chvíli a zkuste to znovu.'
+      setMessage(`${errorText(error)}${retryMessage} Pokud se změna neprojeví, po odeznění limitu obnovte stránku.`)
+      return
+    }
     setMessage(errorText(error))
   }, [])
   const loadModels = useCallback(async (signedInUser: string, epoch = epochRef.current) => {
     setLoading(true)
     try {
       const result = await apiPost<{ models: string[] }>('models/get')
-      const loaded: Model[] = await Promise.all((result.models ?? []).map(async (name) => {
+      const loaded = await mapWithConcurrency(result.models ?? [], 4, async (name): Promise<Model> => {
         const details = await apiPost<ApiModel>('model/get', { m_name: name })
         return { id: name, name, parameters: (details.parameters ?? []).map((p) => ({ id: `${name}/${p.p_name}`, name: p.p_name, values: p.values ?? [] })), sets: (details.sets ?? []).map((s) => ({ id: `${name}/${s.name}`, name: s.name, strength: s.n_way, parameters: [], tests: [], loaded: false })) }
-      }))
+      })
       if (epoch !== epochRef.current) return
       setAccountModels((current) => loaded.map((model) => ({ ...model, sets: model.sets.map((set) => current.find((item) => item.name === model.name)?.sets.find((old) => old.name === set.name && old.loaded) ?? set) })))
       setAccountSelected((current) => loaded.some((item) => item.name === current) ? current : loaded[0]?.name ?? '')
@@ -108,6 +129,22 @@ export function RspPairwiseApi() {
       return null
     }
   }
+  function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const queued = mutationQueueRef.current.then(async () => {
+      const wait = mutationIntervalMs - (Date.now() - lastMutationAtRef.current)
+      if (wait > 0) await new Promise((resolve) => window.setTimeout(resolve, wait))
+      try { return await operation() } finally { lastMutationAtRef.current = Date.now() }
+    })
+    mutationQueueRef.current = queued.then(() => undefined, () => undefined)
+    return queued
+  }
+  function performMutation<T>(operation: () => Promise<T>): Promise<T | null> {
+    const epoch = epochRef.current
+    return perform(() => enqueueMutation(() => epoch === epochRef.current ? operation() : Promise.resolve(null as T)))
+  }
+  function updateAccountModel(name: string, fn: (item: Model) => Model) {
+    setAccountModels((current) => current.map((item) => item.name === name ? fn(item) : item))
+  }
   function updateModel(fn: (item: Model) => Model) { setModels((current) => current.map((item) => item.name === model.name ? fn(item) : item)) }
   function guard(fn: () => void) { try { fn() } catch (error) { showError(error) } }
 
@@ -127,7 +164,13 @@ export function RspPairwiseApi() {
     try {
       const name = uniqueName(newModelName, models.map((m) => m.name))
       if (!user) { setGuestModels((current) => [...current, { id: name, name, parameters: [], sets: [] }]); setGuestSelected(name); setActiveSetName('') }
-      else { const epoch = epochRef.current; if (await perform(() => apiPost('model/create', { m_name: name })) !== null) { await loadModels(user, epoch); if (epoch === epochRef.current) setAccountSelected(name) } else return }
+      else {
+        if (await performMutation(() => apiPost('model/create', { m_name: name })) !== null) {
+          setAccountModels((current) => [...current, { id: name, name, parameters: [], sets: [] }])
+          setAccountSelected(name)
+          setActiveSetName('')
+        } else return
+      }
       setNewModelName('')
     } catch (error) { showError(error) }
   }
@@ -136,13 +179,28 @@ export function RspPairwiseApi() {
     try {
       const name = uniqueName(raw, models.map((m) => m.name))
       if (!user) { updateModel((m) => ({ ...m, id: name, name })); setGuestSelected(name) }
-      else { const epoch = epochRef.current; if (await perform(() => apiPost('model/rename', { m_name: model.name, m_new_name: name })) !== null) { await loadModels(user, epoch); if (epoch === epochRef.current) setAccountSelected(name) } }
+      else if (await performMutation(() => apiPost('model/rename', { m_name: model.name, m_new_name: name })) !== null) {
+        const oldName = model.name
+        setAccountModels((current) => current.map((item) => item.name === oldName ? {
+          ...item,
+          id: name,
+          name,
+          parameters: item.parameters.map((parameter) => ({ ...parameter, id: `${name}/${parameter.name}` })),
+          sets: item.sets.map((set) => ({ ...set, id: `${name}/${set.name}` })),
+        } : item))
+        setAccountSelected(name)
+      }
     } catch (error) { showError(error) }
   }
   async function deleteModel() {
     if (!model.name || !window.confirm(`Opravdu smazat model „${model.name}“?`)) return
     if (!user) { const remaining = models.filter((m) => m.name !== model.name); setGuestModels(remaining); setGuestSelected(remaining[0]?.name ?? ''); setActiveSetName('') }
-    else if (await perform(() => apiPost('model/destroy', { m_name: model.name })) !== null) { setActiveSetName(''); await loadModels(user) }
+    else if (await performMutation(() => apiPost('model/destroy', { m_name: model.name })) !== null) {
+      const remaining = accountModels.filter((item) => item.name !== model.name)
+      setAccountModels(remaining)
+      setAccountSelected(remaining[0]?.name ?? '')
+      setActiveSetName('')
+    }
   }
   async function createParameter(event: React.FormEvent) {
     event.preventDefault()
@@ -151,8 +209,9 @@ export function RspPairwiseApi() {
       if (model.parameters.length >= 100) throw new Error('Model může mít nejvýše 100 parametrů.')
       const name = uniqueName(newParameterName, model.parameters.map((p) => p.name))
       if (!user) updateModel((m) => ({ ...m, parameters: [...m.parameters, { id: `${m.name}/${name}`, name, values: [] }] }))
-      else if (await perform(() => apiPost('model/param/create', { m_name: model.name, p_name: name })) !== null) await loadModels(user)
-      else return
+      else if (await performMutation(() => apiPost('model/param/create', { m_name: model.name, p_name: name })) !== null) {
+        updateAccountModel(model.name, (item) => ({ ...item, parameters: [...item.parameters, { id: `${item.name}/${name}`, name, values: [] }] }))
+      } else return
       setNewParameterName('')
     } catch (error) { showError(error) }
   }
@@ -161,13 +220,17 @@ export function RspPairwiseApi() {
     try {
       const name = uniqueName(raw, model.parameters.map((p) => p.name))
       if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === oldName ? { ...p, name } : p) }))
-      else if (await perform(() => apiPost('model/param/rename', { m_name: model.name, p_name: oldName, p_new_name: name })) !== null) await loadModels(user)
+      else if (await performMutation(() => apiPost('model/param/rename', { m_name: model.name, p_name: oldName, p_new_name: name })) !== null) {
+        updateAccountModel(model.name, (item) => ({ ...item, parameters: item.parameters.map((parameter) => parameter.name === oldName ? { ...parameter, id: `${item.name}/${name}`, name } : parameter) }))
+      }
     } catch (error) { showError(error) }
   }
   async function deleteParameter(name: string) {
     if (!window.confirm(`Opravdu smazat parametr „${name}“?`)) return
     if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.filter((p) => p.name !== name) }))
-    else if (await perform(() => apiPost('model/param/destroy', { m_name: model.name, p_name: name })) !== null) await loadModels(user)
+    else if (await performMutation(() => apiPost('model/param/destroy', { m_name: model.name, p_name: name })) !== null) {
+      updateAccountModel(model.name, (item) => ({ ...item, parameters: item.parameters.filter((parameter) => parameter.name !== name) }))
+    }
   }
   async function addValue(parameterName: string, raw: string) {
     try {
@@ -176,12 +239,16 @@ export function RspPairwiseApi() {
       if (parameter.values.length >= 100) throw new Error('Parametr může mít nejvýše 100 hodnot.')
       const value = uniqueName(raw, parameter.values, 512)
       if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === parameterName ? { ...p, values: [...p.values, value] } : p) }))
-      else if (await perform(() => apiPost('model/param/value/add', { m_name: model.name, p_name: parameterName, value })) !== null) await loadModels(user)
+      else if (await performMutation(() => apiPost('model/param/value/add', { m_name: model.name, p_name: parameterName, value })) !== null) {
+        updateAccountModel(model.name, (item) => ({ ...item, parameters: item.parameters.map((entry) => entry.name === parameterName ? { ...entry, values: [...entry.values, value] } : entry) }))
+      }
     } catch (error) { showError(error) }
   }
   async function removeValue(parameterName: string, value: string) {
     if (!user) updateModel((m) => ({ ...m, parameters: m.parameters.map((p) => p.name === parameterName ? { ...p, values: p.values.filter((v) => v !== value) } : p) }))
-    else if (await perform(() => apiPost('model/param/value/remove', { m_name: model.name, p_name: parameterName, value })) !== null) await loadModels(user)
+    else if (await performMutation(() => apiPost('model/param/value/remove', { m_name: model.name, p_name: parameterName, value })) !== null) {
+      updateAccountModel(model.name, (item) => ({ ...item, parameters: item.parameters.map((entry) => entry.name === parameterName ? { ...entry, values: entry.values.filter((current) => current !== value) } : entry) }))
+    }
   }
   function runWorker(parameters: Parameter[], coverage: number) {
     return new Promise<string[][]>((resolve, reject) => {
@@ -204,10 +271,9 @@ export function RspPairwiseApi() {
   async function saveSet(set: TestSet) {
     if (!user) { updateModel((m) => ({ ...m, sets: [...m.sets, set] })); setActiveSetName(set.name); return true }
     const epoch = epochRef.current
-    if (await perform(() => apiPost('model/set/save', { m_name: model.name, name: set.name, n_way: set.strength, data_json: { parameters: set.parameters, tests: set.tests } })) === null) return false
-    await loadModels(user, epoch)
+    if (await performMutation(() => apiPost('model/set/save', { m_name: model.name, name: set.name, n_way: set.strength, data_json: { parameters: set.parameters, tests: set.tests } })) === null) return false
     if (epoch !== epochRef.current) return false
-    setAccountModels((current) => current.map((m) => m.name === model.name ? { ...m, sets: m.sets.map((s) => s.name === set.name ? set : s) } : m))
+    updateAccountModel(model.name, (item) => ({ ...item, sets: [...item.sets.filter((existing) => existing.name !== set.name), set] }))
     setActiveSetName(set.name)
     return true
   }
@@ -242,8 +308,9 @@ export function RspPairwiseApi() {
   async function deleteSet(name: string) {
     if (!window.confirm(`Opravdu smazat sadu „${name}“?`)) return
     if (!user) updateModel((m) => ({ ...m, sets: m.sets.filter((s) => s.name !== name) }))
-    else if (await perform(() => apiPost('model/set/erase', { m_name: model.name, name })) !== null) await loadModels(user)
-    else return
+    else if (await performMutation(() => apiPost('model/set/erase', { m_name: model.name, name })) !== null) {
+      updateAccountModel(model.name, (item) => ({ ...item, sets: item.sets.filter((set) => set.name !== name) }))
+    } else return
     if (activeSetName === name) setActiveSetName('')
   }
   async function importFile(mode: 'model' | 'scenarios', file: File) {
@@ -272,7 +339,9 @@ export function RspPairwiseApi() {
               }
             }
             if (epoch !== epochRef.current) return
-            await loadModels(user, epoch); setAccountSelected(imported.name)
+            setAccountModels((current) => [...current, imported])
+            setAccountSelected(imported.name)
+            setActiveSetName('')
           } catch (error) {
             if (epoch !== epochRef.current) return
             if (error instanceof ApiError && error.status === 401) {

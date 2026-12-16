@@ -14,6 +14,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly retryAfterMs?: number,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -21,6 +22,14 @@ export class ApiError extends Error {
 }
 
 export const API_ADDRESS = '/api'
+
+function retryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000)
+  const date = Date.parse(value)
+  return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now())
+}
 
 export async function apiPost<T>(route: string, body: Record<string, unknown> = {}): Promise<T> {
   let response: Response
@@ -51,7 +60,7 @@ export async function apiPost<T>(route: string, body: Record<string, unknown> = 
       payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string'
         ? payload.error
         : `API vrátilo chybu ${response.status}.`
-    throw new ApiError(message, response.status)
+    throw new ApiError(message, response.status, retryAfterMs(response.headers.get('Retry-After')))
   }
 
   return payload as T
